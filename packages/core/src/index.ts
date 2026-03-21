@@ -142,6 +142,10 @@ export type {
 // ─── Brain ───────────────────────────────────────────────────────────
 export { Brain } from './brain/brain.js';
 export { BrainIntelligence } from './brain/intelligence.js';
+export { StrengthScorer } from './brain/strength-scorer.js';
+export { SessionManager as BrainSessionManager } from './brain/session-manager.js';
+export { ProposalManager } from './brain/proposal-manager.js';
+export { AutoLearning } from './brain/auto-learning.js';
 export type {
   ScoringWeights,
   ScoreBreakdown,
