@@ -6,12 +6,13 @@
  * takes Vault + Brain as constructor deps.
  */
 
-import { randomUUID } from 'node:crypto';
 import type { Vault } from '../vault/vault.js';
 import type { Brain } from './brain.js';
 import type { PersistenceProvider } from '../persistence/types.js';
 import { StrengthScorer } from './strength-scorer.js';
 import { SessionManager } from './session-manager.js';
+import { ProposalManager } from './proposal-manager.js';
+import type { GovernanceGate, PromoteResult } from './proposal-manager.js';
 import type {
   PatternStrength,
   StrengthsQuery,
@@ -49,6 +50,7 @@ export class BrainIntelligence {
   private provider: PersistenceProvider;
   private scorer: StrengthScorer;
   private sessions: SessionManager;
+  private proposals: ProposalManager;
 
   constructor(vault: Vault, brain: Brain) {
     this.vault = vault;
@@ -57,6 +59,7 @@ export class BrainIntelligence {
     this.scorer = new StrengthScorer(vault);
     this.initializeTables();
     this.sessions = new SessionManager(this.provider);
+    this.proposals = new ProposalManager(this.provider, brain);
   }
 
   // ─── Table Initialization ─────────────────────────────────────────
@@ -312,7 +315,7 @@ export class BrainIntelligence {
       if (count >= EXTRACTION_TOOL_THRESHOLD) {
         rulesApplied.push('repeated_tool_usage');
         proposals.push(
-          this.createProposal(sessionId, 'repeated_tool_usage', 'pattern', {
+          this.proposals.createProposal(sessionId, 'repeated_tool_usage', 'pattern', {
             title: `Frequent use of ${tool}`,
             description: `Tool ${tool} was used ${count} times in session. Consider automating or abstracting this workflow.`,
             confidence: Math.min(0.9, 0.5 + count * 0.1),
@@ -339,7 +342,7 @@ export class BrainIntelligence {
         const [topDir, topFiles] = significantDirs.sort((a, b) => b[1].length - a[1].length)[0];
         rulesApplied.push('multi_file_edit');
         proposals.push(
-          this.createProposal(sessionId, 'multi_file_edit', 'pattern', {
+          this.proposals.createProposal(sessionId, 'multi_file_edit', 'pattern', {
             title: `Multi-file change pattern in ${topDir} (${topFiles.length} files)`,
             description: `Session modified ${topFiles.length} files in ${topDir}: ${topFiles.slice(0, 5).join(', ')}${topFiles.length > 5 ? '...' : ''}. This may indicate an architectural pattern.`,
             confidence: Math.min(0.8, 0.4 + topFiles.length * 0.05),
@@ -356,7 +359,7 @@ export class BrainIntelligence {
       if (durationMin > EXTRACTION_LONG_SESSION_MINUTES) {
         rulesApplied.push('long_session');
         proposals.push(
-          this.createProposal(sessionId, 'long_session', 'pattern', {
+          this.proposals.createProposal(sessionId, 'long_session', 'pattern', {
             title: `Long session (${Math.round(durationMin)} minutes)`,
             description: `Session lasted ${Math.round(durationMin)} minutes. Deep work session — review if this duration was productive or indicates a need for better tooling.`,
             confidence: 0.3,
@@ -369,7 +372,7 @@ export class BrainIntelligence {
     if (session.planId && session.planOutcome === 'completed') {
       rulesApplied.push('plan_completed');
       proposals.push(
-        this.createProposal(sessionId, 'plan_completed', 'workflow', {
+        this.proposals.createProposal(sessionId, 'plan_completed', 'workflow', {
           title: `Successful plan: ${session.planId}`,
           description: `Plan ${session.planId} completed successfully. This workflow can be reused for similar tasks.`,
           confidence: 0.65,
@@ -381,7 +384,7 @@ export class BrainIntelligence {
     if (session.planId && session.planOutcome === 'abandoned') {
       rulesApplied.push('plan_abandoned');
       proposals.push(
-        this.createProposal(sessionId, 'plan_abandoned', 'anti-pattern', {
+        this.proposals.createProposal(sessionId, 'plan_abandoned', 'anti-pattern', {
           title: `Abandoned plan: ${session.planId}`,
           description: `Plan ${session.planId} was abandoned. Review what went wrong to avoid repeating in future sessions.`,
           confidence: 0.7,
@@ -414,7 +417,7 @@ export class BrainIntelligence {
       if (acceptRate >= EXTRACTION_HIGH_FEEDBACK_RATIO) {
         rulesApplied.push('high_accept_ratio');
         proposals.push(
-          this.createProposal(sessionId, 'high_accept_ratio', 'pattern', {
+          this.proposals.createProposal(sessionId, 'high_accept_ratio', 'pattern', {
             title: `High search acceptance rate (${Math.round(acceptRate * 100)}%)`,
             description: `Search results were accepted ${Math.round(acceptRate * 100)}% of the time. Brain scoring is well-calibrated for this type of work.`,
             confidence: 0.7,
@@ -423,7 +426,7 @@ export class BrainIntelligence {
       } else if (dismissRate >= EXTRACTION_HIGH_FEEDBACK_RATIO) {
         rulesApplied.push('high_dismiss_ratio');
         proposals.push(
-          this.createProposal(sessionId, 'high_dismiss_ratio', 'anti-pattern', {
+          this.proposals.createProposal(sessionId, 'high_dismiss_ratio', 'anti-pattern', {
             title: `High search dismissal rate (${Math.round(dismissRate * 100)}%)`,
             description: `Search results were dismissed ${Math.round(dismissRate * 100)}% of the time. Brain scoring may need recalibration for this domain.`,
             confidence: 0.7,
@@ -448,147 +451,22 @@ export class BrainIntelligence {
     return this.sessions.resetExtracted(options);
   }
 
+  // ─── Proposals (delegated to ProposalManager) ───────────────────
+
   getProposals(options?: {
     sessionId?: string;
     promoted?: boolean;
     limit?: number;
   }): KnowledgeProposal[] {
-    const conditions: string[] = [];
-    const values: unknown[] = [];
-
-    if (options?.sessionId) {
-      conditions.push('session_id = ?');
-      values.push(options.sessionId);
-    }
-    if (options?.promoted !== undefined && options.promoted !== null) {
-      conditions.push('promoted = ?');
-      values.push(options.promoted ? 1 : 0);
-    }
-
-    const where = conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : '';
-    const limit = options?.limit ?? 50;
-    values.push(limit);
-
-    const rows = this.provider.all<{
-      id: string;
-      session_id: string;
-      rule: string;
-      type: string;
-      title: string;
-      description: string;
-      confidence: number;
-      promoted: number;
-      created_at: string;
-    }>(`SELECT * FROM brain_proposals ${where} ORDER BY created_at DESC LIMIT ?`, values);
-
-    return rows.map((r) => this.rowToProposal(r));
+    return this.proposals.getProposals(options);
   }
 
   promoteProposals(
     proposalIds: string[],
-    governanceGate?: {
-      evaluateCapture: (
-        projectPath: string,
-        entry: { type: string; category: string; title?: string },
-      ) => { action: string; reason?: string };
-      propose: (
-        projectPath: string,
-        entryData: {
-          entryId?: string;
-          title: string;
-          type: string;
-          category: string;
-          data?: Record<string, unknown>;
-        },
-        source?: string,
-      ) => number;
-    },
+    governanceGate?: GovernanceGate,
     projectPath?: string,
-  ): {
-    promoted: number;
-    failed: string[];
-    gated: Array<{ id: string; action: string; reason?: string }>;
-  } {
-    let promoted = 0;
-    const failed: string[] = [];
-    const gated: Array<{ id: string; action: string; reason?: string }> = [];
-    const pp = projectPath ?? '.';
-
-    for (const id of proposalIds) {
-      const row = this.provider.get<{
-        id: string;
-        session_id: string;
-        rule: string;
-        type: string;
-        title: string;
-        description: string;
-        confidence: number;
-        promoted: number;
-        created_at: string;
-      }>('SELECT * FROM brain_proposals WHERE id = ?', [id]);
-
-      if (!row) {
-        failed.push(id);
-        continue;
-      }
-
-      if (row.promoted) continue; // Already promoted
-
-      // Map type for vault
-      const rawType = row.type;
-      const vaultType: 'pattern' | 'anti-pattern' | 'rule' =
-        rawType === 'anti-pattern' ? 'anti-pattern' : 'pattern';
-
-      // Governance gate (when provided)
-      if (governanceGate) {
-        const decision = governanceGate.evaluateCapture(pp, {
-          type: vaultType,
-          category: 'brain-intelligence',
-          title: row.title,
-        });
-
-        if (decision.action === 'propose') {
-          governanceGate.propose(
-            pp,
-            {
-              entryId: `proposal-${id}`,
-              title: row.title,
-              type: vaultType,
-              category: 'brain-intelligence',
-              data: {
-                severity: 'suggestion',
-                description: row.description,
-                tags: ['auto-extracted', row.rule],
-              },
-            },
-            'brain-promote',
-          );
-          gated.push({ id, action: 'propose', reason: decision.reason });
-          continue;
-        }
-
-        if (decision.action !== 'capture') {
-          gated.push({ id, action: decision.action, reason: decision.reason });
-          continue;
-        }
-      }
-
-      // Capture into vault
-      this.brain.enrichAndCapture({
-        id: `proposal-${id}`,
-        type: vaultType,
-        domain: 'brain-intelligence',
-        title: row.title,
-        severity: 'suggestion',
-        description: row.description,
-        tags: ['auto-extracted', row.rule],
-      });
-
-      this.provider.run('UPDATE brain_proposals SET promoted = 1 WHERE id = ?', [id]);
-      promoted++;
-    }
-
-    return { promoted, failed, gated };
+  ): PromoteResult {
+    return this.proposals.promoteProposals(proposalIds, governanceGate, projectPath);
   }
 
   // ─── Intelligence Pipeline (delegated to StrengthScorer) ─────────
@@ -783,55 +661,5 @@ export class BrainIntelligence {
   }
 
   // ─── Private Helpers ──────────────────────────────────────────────
-
-  private rowToProposal(row: {
-    id: string;
-    session_id: string;
-    rule: string;
-    type: string;
-    title: string;
-    description: string;
-    confidence: number;
-    promoted: number;
-    created_at: string;
-  }): KnowledgeProposal {
-    return {
-      id: row.id,
-      sessionId: row.session_id,
-      rule: row.rule,
-      type: row.type as 'pattern' | 'anti-pattern' | 'workflow',
-      title: row.title,
-      description: row.description,
-      confidence: row.confidence,
-      promoted: row.promoted === 1,
-      createdAt: row.created_at,
-    };
-  }
-
-  private createProposal(
-    sessionId: string,
-    rule: string,
-    type: 'pattern' | 'anti-pattern' | 'workflow',
-    data: { title: string; description: string; confidence: number },
-  ): KnowledgeProposal {
-    const id = randomUUID();
-    this.provider.run(
-      `INSERT INTO brain_proposals (id, session_id, rule, type, title, description, confidence)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [id, sessionId, rule, type, data.title, data.description, data.confidence],
-    );
-
-    return {
-      id,
-      sessionId,
-      rule,
-      type,
-      title: data.title,
-      description: data.description,
-      confidence: data.confidence,
-      promoted: false,
-      createdAt: new Date().toISOString(),
-    };
-  }
 
 }
