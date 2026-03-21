@@ -212,145 +212,21 @@ export class BrainIntelligence {
     const session = this.sessions.getSession(sessionId);
     if (!session) throw new Error('Session not found: ' + sessionId);
 
-    const proposals: KnowledgeProposal[] = [];
-    const rulesApplied: string[] = [];
+    const ctx: RuleContext = { sessionId, proposals: [], rulesApplied: [], create: this.proposals.createProposal.bind(this.proposals) };
 
-    // Rule 1: Repeated tool usage (3+ same tool)
-    const toolCounts = new Map<string, number>();
-    for (const t of session.toolsUsed) {
-      toolCounts.set(t, (toolCounts.get(t) ?? 0) + 1);
-    }
-    for (const [tool, count] of toolCounts) {
-      if (count >= EXTRACTION_TOOL_THRESHOLD) {
-        rulesApplied.push('repeated_tool_usage');
-        proposals.push(
-          this.proposals.createProposal(sessionId, 'repeated_tool_usage', 'pattern', {
-            title: `Frequent use of ${tool}`,
-            description: `Tool ${tool} was used ${count} times in session. Consider automating or abstracting this workflow.`,
-            confidence: Math.min(0.9, 0.5 + count * 0.1),
-          }),
-        );
-      }
-    }
+    applyRepeatedToolRule(ctx, session);
+    applyMultiFileEditRule(ctx, session);
+    applyLongSessionRule(ctx, session);
+    applyPlanCompletedRule(ctx, session);
+    applyPlanAbandonedRule(ctx, session);
+    applyFeedbackRatioRule(ctx, session, this.provider);
 
-    // Rule 2: Multi-file edits (3+ files sharing a common parent directory)
-    if (session.filesModified.length >= EXTRACTION_FILE_THRESHOLD) {
-      // Group files by parent directory to filter noise
-      const dirGroups = new Map<string, string[]>();
-      for (const f of session.filesModified) {
-        const dir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.';
-        const list = dirGroups.get(dir) ?? [];
-        list.push(f);
-        dirGroups.set(dir, list);
-      }
-      // Only fire if at least 3 files share a common parent directory
-      const significantDirs = [...dirGroups.entries()].filter(
-        ([, files]) => files.length >= EXTRACTION_FILE_THRESHOLD,
-      );
-      if (significantDirs.length > 0) {
-        const [topDir, topFiles] = significantDirs.sort((a, b) => b[1].length - a[1].length)[0];
-        rulesApplied.push('multi_file_edit');
-        proposals.push(
-          this.proposals.createProposal(sessionId, 'multi_file_edit', 'pattern', {
-            title: `Multi-file change pattern in ${topDir} (${topFiles.length} files)`,
-            description: `Session modified ${topFiles.length} files in ${topDir}: ${topFiles.slice(0, 5).join(', ')}${topFiles.length > 5 ? '...' : ''}. This may indicate an architectural pattern.`,
-            confidence: Math.min(0.8, 0.4 + topFiles.length * 0.05),
-          }),
-        );
-      }
-    }
-
-    // Rule 3: Long session (>30min) — neutral observation, not anti-pattern
-    if (session.endedAt && session.startedAt) {
-      const durationMs =
-        new Date(session.endedAt).getTime() - new Date(session.startedAt).getTime();
-      const durationMin = durationMs / 60000;
-      if (durationMin > EXTRACTION_LONG_SESSION_MINUTES) {
-        rulesApplied.push('long_session');
-        proposals.push(
-          this.proposals.createProposal(sessionId, 'long_session', 'pattern', {
-            title: `Long session (${Math.round(durationMin)} minutes)`,
-            description: `Session lasted ${Math.round(durationMin)} minutes. Deep work session — review if this duration was productive or indicates a need for better tooling.`,
-            confidence: 0.3,
-          }),
-        );
-      }
-    }
-
-    // Rule 4: Plan completed — moderate confidence to avoid auto-promoting generic entries
-    if (session.planId && session.planOutcome === 'completed') {
-      rulesApplied.push('plan_completed');
-      proposals.push(
-        this.proposals.createProposal(sessionId, 'plan_completed', 'workflow', {
-          title: `Successful plan: ${session.planId}`,
-          description: `Plan ${session.planId} completed successfully. This workflow can be reused for similar tasks.`,
-          confidence: 0.65,
-        }),
-      );
-    }
-
-    // Rule 5: Plan abandoned
-    if (session.planId && session.planOutcome === 'abandoned') {
-      rulesApplied.push('plan_abandoned');
-      proposals.push(
-        this.proposals.createProposal(sessionId, 'plan_abandoned', 'anti-pattern', {
-          title: `Abandoned plan: ${session.planId}`,
-          description: `Plan ${session.planId} was abandoned. Review what went wrong to avoid repeating in future sessions.`,
-          confidence: 0.7,
-        }),
-      );
-    }
-
-    // Rule 6: High feedback ratio (>80% accept or dismiss)
-    const feedbackRow = this.provider.get<{
-      total: number;
-      accepted: number;
-      dismissed: number;
-    }>(
-      `SELECT COUNT(*) as total,
-              SUM(CASE WHEN action = 'accepted' THEN 1 ELSE 0 END) as accepted,
-              SUM(CASE WHEN action = 'dismissed' THEN 1 ELSE 0 END) as dismissed
-       FROM brain_feedback
-       WHERE created_at >= ? AND created_at <= ?`,
-      [session.startedAt, session.endedAt ?? new Date().toISOString()],
-    ) as {
-      total: number;
-      accepted: number;
-      dismissed: number;
-    };
-
-    if (feedbackRow.total >= 3) {
-      const acceptRate = feedbackRow.accepted / feedbackRow.total;
-      const dismissRate = feedbackRow.dismissed / feedbackRow.total;
-
-      if (acceptRate >= EXTRACTION_HIGH_FEEDBACK_RATIO) {
-        rulesApplied.push('high_accept_ratio');
-        proposals.push(
-          this.proposals.createProposal(sessionId, 'high_accept_ratio', 'pattern', {
-            title: `High search acceptance rate (${Math.round(acceptRate * 100)}%)`,
-            description: `Search results were accepted ${Math.round(acceptRate * 100)}% of the time. Brain scoring is well-calibrated for this type of work.`,
-            confidence: 0.7,
-          }),
-        );
-      } else if (dismissRate >= EXTRACTION_HIGH_FEEDBACK_RATIO) {
-        rulesApplied.push('high_dismiss_ratio');
-        proposals.push(
-          this.proposals.createProposal(sessionId, 'high_dismiss_ratio', 'anti-pattern', {
-            title: `High search dismissal rate (${Math.round(dismissRate * 100)}%)`,
-            description: `Search results were dismissed ${Math.round(dismissRate * 100)}% of the time. Brain scoring may need recalibration for this domain.`,
-            confidence: 0.7,
-          }),
-        );
-      }
-    }
-
-    // Mark session as extracted
     this.sessions.markExtracted(sessionId);
 
     return {
       sessionId,
-      proposals,
-      rulesApplied: [...new Set(rulesApplied)],
+      proposals: ctx.proposals,
+      rulesApplied: [...new Set(ctx.rulesApplied)],
     };
   }
 
@@ -569,6 +445,141 @@ export class BrainIntelligence {
     return result;
   }
 
-  // ─── Private Helpers ──────────────────────────────────────────────
+}
 
+// ─── Extraction Rules (never-nester: each rule is a named function) ──
+
+interface RuleContext {
+  sessionId: string;
+  proposals: KnowledgeProposal[];
+  rulesApplied: string[];
+  create: ProposalManager['createProposal'];
+}
+
+function applyRepeatedToolRule(ctx: RuleContext, session: BrainSession): void {
+  const toolCounts = new Map<string, number>();
+  for (const t of session.toolsUsed) {
+    toolCounts.set(t, (toolCounts.get(t) ?? 0) + 1);
+  }
+  for (const [tool, count] of toolCounts) {
+    if (count < EXTRACTION_TOOL_THRESHOLD) continue;
+    ctx.rulesApplied.push('repeated_tool_usage');
+    ctx.proposals.push(
+      ctx.create(ctx.sessionId, 'repeated_tool_usage', 'pattern', {
+        title: `Frequent use of ${tool}`,
+        description: `Tool ${tool} was used ${count} times in session. Consider automating or abstracting this workflow.`,
+        confidence: Math.min(0.9, 0.5 + count * 0.1),
+      }),
+    );
+  }
+}
+
+function applyMultiFileEditRule(ctx: RuleContext, session: BrainSession): void {
+  if (session.filesModified.length < EXTRACTION_FILE_THRESHOLD) return;
+
+  const dirGroups = new Map<string, string[]>();
+  for (const f of session.filesModified) {
+    const dir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.';
+    const list = dirGroups.get(dir) ?? [];
+    list.push(f);
+    dirGroups.set(dir, list);
+  }
+
+  const significantDirs = [...dirGroups.entries()].filter(
+    ([, files]) => files.length >= EXTRACTION_FILE_THRESHOLD,
+  );
+  if (significantDirs.length === 0) return;
+
+  const [topDir, topFiles] = significantDirs.sort((a, b) => b[1].length - a[1].length)[0];
+  ctx.rulesApplied.push('multi_file_edit');
+  ctx.proposals.push(
+    ctx.create(ctx.sessionId, 'multi_file_edit', 'pattern', {
+      title: `Multi-file change pattern in ${topDir} (${topFiles.length} files)`,
+      description: `Session modified ${topFiles.length} files in ${topDir}: ${topFiles.slice(0, 5).join(', ')}${topFiles.length > 5 ? '...' : ''}. This may indicate an architectural pattern.`,
+      confidence: Math.min(0.8, 0.4 + topFiles.length * 0.05),
+    }),
+  );
+}
+
+function applyLongSessionRule(ctx: RuleContext, session: BrainSession): void {
+  if (!session.endedAt || !session.startedAt) return;
+  const durationMs = new Date(session.endedAt).getTime() - new Date(session.startedAt).getTime();
+  const durationMin = durationMs / 60000;
+  if (durationMin <= EXTRACTION_LONG_SESSION_MINUTES) return;
+
+  ctx.rulesApplied.push('long_session');
+  ctx.proposals.push(
+    ctx.create(ctx.sessionId, 'long_session', 'pattern', {
+      title: `Long session (${Math.round(durationMin)} minutes)`,
+      description: `Session lasted ${Math.round(durationMin)} minutes. Deep work session — review if this duration was productive or indicates a need for better tooling.`,
+      confidence: 0.3,
+    }),
+  );
+}
+
+function applyPlanCompletedRule(ctx: RuleContext, session: BrainSession): void {
+  if (!session.planId || session.planOutcome !== 'completed') return;
+  ctx.rulesApplied.push('plan_completed');
+  ctx.proposals.push(
+    ctx.create(ctx.sessionId, 'plan_completed', 'workflow', {
+      title: `Successful plan: ${session.planId}`,
+      description: `Plan ${session.planId} completed successfully. This workflow can be reused for similar tasks.`,
+      confidence: 0.65,
+    }),
+  );
+}
+
+function applyPlanAbandonedRule(ctx: RuleContext, session: BrainSession): void {
+  if (!session.planId || session.planOutcome !== 'abandoned') return;
+  ctx.rulesApplied.push('plan_abandoned');
+  ctx.proposals.push(
+    ctx.create(ctx.sessionId, 'plan_abandoned', 'anti-pattern', {
+      title: `Abandoned plan: ${session.planId}`,
+      description: `Plan ${session.planId} was abandoned. Review what went wrong to avoid repeating in future sessions.`,
+      confidence: 0.7,
+    }),
+  );
+}
+
+function applyFeedbackRatioRule(
+  ctx: RuleContext,
+  session: BrainSession,
+  provider: PersistenceProvider,
+): void {
+  const feedbackRow = provider.get<{ total: number; accepted: number; dismissed: number }>(
+    `SELECT COUNT(*) as total,
+            SUM(CASE WHEN action = 'accepted' THEN 1 ELSE 0 END) as accepted,
+            SUM(CASE WHEN action = 'dismissed' THEN 1 ELSE 0 END) as dismissed
+     FROM brain_feedback
+     WHERE created_at >= ? AND created_at <= ?`,
+    [session.startedAt, session.endedAt ?? new Date().toISOString()],
+  ) as { total: number; accepted: number; dismissed: number };
+
+  if (feedbackRow.total < 3) return;
+
+  const acceptRate = feedbackRow.accepted / feedbackRow.total;
+  const dismissRate = feedbackRow.dismissed / feedbackRow.total;
+
+  if (acceptRate >= EXTRACTION_HIGH_FEEDBACK_RATIO) {
+    ctx.rulesApplied.push('high_accept_ratio');
+    ctx.proposals.push(
+      ctx.create(ctx.sessionId, 'high_accept_ratio', 'pattern', {
+        title: `High search acceptance rate (${Math.round(acceptRate * 100)}%)`,
+        description: `Search results were accepted ${Math.round(acceptRate * 100)}% of the time. Brain scoring is well-calibrated for this type of work.`,
+        confidence: 0.7,
+      }),
+    );
+    return;
+  }
+
+  if (dismissRate >= EXTRACTION_HIGH_FEEDBACK_RATIO) {
+    ctx.rulesApplied.push('high_dismiss_ratio');
+    ctx.proposals.push(
+      ctx.create(ctx.sessionId, 'high_dismiss_ratio', 'anti-pattern', {
+        title: `High search dismissal rate (${Math.round(dismissRate * 100)}%)`,
+        description: `Search results were dismissed ${Math.round(dismissRate * 100)}% of the time. Brain scoring may need recalibration for this domain.`,
+        confidence: 0.7,
+      }),
+    );
+  }
 }
