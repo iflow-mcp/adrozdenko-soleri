@@ -11,6 +11,7 @@ import type { Vault } from '../vault/vault.js';
 import type { Brain } from './brain.js';
 import type { PersistenceProvider } from '../persistence/types.js';
 import { StrengthScorer } from './strength-scorer.js';
+import { SessionManager } from './session-manager.js';
 import type {
   PatternStrength,
   StrengthsQuery,
@@ -47,6 +48,7 @@ export class BrainIntelligence {
   private brain: Brain;
   private provider: PersistenceProvider;
   private scorer: StrengthScorer;
+  private sessions: SessionManager;
 
   constructor(vault: Vault, brain: Brain) {
     this.vault = vault;
@@ -54,6 +56,7 @@ export class BrainIntelligence {
     this.provider = vault.getProvider();
     this.scorer = new StrengthScorer(vault);
     this.initializeTables();
+    this.sessions = new SessionManager(this.provider);
   }
 
   // ─── Table Initialization ─────────────────────────────────────────
@@ -128,58 +131,19 @@ export class BrainIntelligence {
     `);
   }
 
-  // ─── Session Lifecycle ────────────────────────────────────────────
+  // ─── Session Lifecycle (delegated to SessionManager) ─────────────
 
   lifecycle(input: SessionLifecycleInput): BrainSession {
-    if (input.action === 'start') {
-      const id = input.sessionId ?? randomUUID();
-      this.provider.run(
-        `INSERT INTO brain_sessions (id, domain, context, tools_used, files_modified, plan_id)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          input.domain ?? null,
-          input.context ?? null,
-          JSON.stringify(input.toolsUsed ?? []),
-          JSON.stringify(input.filesModified ?? []),
-          input.planId ?? null,
-        ],
-      );
-      return this.getSession(id)!;
+    const session = this.sessions.lifecycle(input);
+
+    // Auto-extract knowledge on session end if enough signal
+    if (input.action === 'end') {
+      this.autoExtractIfReady(session);
+      // Return fresh session (extractedAt may have been set)
+      return this.sessions.getSession(session.id)!;
     }
 
-    // action === 'end'
-    const sessionId = input.sessionId;
-    if (!sessionId) throw new Error('sessionId required for end action');
-
-    const updates: string[] = ["ended_at = datetime('now')"];
-    const values: unknown[] = [];
-
-    if (input.toolsUsed) {
-      updates.push('tools_used = ?');
-      values.push(JSON.stringify(input.toolsUsed));
-    }
-    if (input.filesModified) {
-      updates.push('files_modified = ?');
-      values.push(JSON.stringify(input.filesModified));
-    }
-    if (input.planId) {
-      updates.push('plan_id = ?');
-      values.push(input.planId);
-    }
-    if (input.planOutcome) {
-      updates.push('plan_outcome = ?');
-      values.push(input.planOutcome);
-    }
-
-    values.push(sessionId);
-    this.provider.run(`UPDATE brain_sessions SET ${updates.join(', ')} WHERE id = ?`, values);
-
-    // Auto-extract knowledge if session has enough signal
-    this.autoExtractIfReady(this.getSession(sessionId)!);
-
-    // Return fresh session (extractedAt may have been set by auto-extract)
-    return this.getSession(sessionId)!;
+    return session;
   }
 
   /**
@@ -281,171 +245,34 @@ export class BrainIntelligence {
     }
   }
 
+  // ─── Session Query & Quality (delegated to SessionManager) ──────
+
   getSessionContext(limit = 10): SessionContext {
-    const rows = this.provider.all<{
-      id: string;
-      started_at: string;
-      ended_at: string | null;
-      domain: string | null;
-      context: string | null;
-      tools_used: string;
-      files_modified: string;
-      plan_id: string | null;
-      plan_outcome: string | null;
-      extracted_at: string | null;
-    }>('SELECT * FROM brain_sessions ORDER BY started_at DESC LIMIT ?', [limit]);
-
-    const sessions = rows.map((r) => this.rowToSession(r));
-
-    // Aggregate tool frequency
-    const toolCounts = new Map<string, number>();
-    const fileCounts = new Map<string, number>();
-    for (const s of sessions) {
-      for (const t of s.toolsUsed) {
-        toolCounts.set(t, (toolCounts.get(t) ?? 0) + 1);
-      }
-      for (const f of s.filesModified) {
-        fileCounts.set(f, (fileCounts.get(f) ?? 0) + 1);
-      }
-    }
-
-    const toolFrequency = [...toolCounts.entries()]
-      .map(([tool, count]) => ({ tool, count }))
-      .sort((a, b) => b.count - a.count);
-
-    const fileFrequency = [...fileCounts.entries()]
-      .map(([file, count]) => ({ file, count }))
-      .sort((a, b) => b.count - a.count);
-
-    return { recentSessions: sessions, toolFrequency, fileFrequency };
+    return this.sessions.getSessionContext(limit);
   }
 
   archiveSessions(olderThanDays = 30): { archived: number } {
-    const result = this.provider.run(
-      `DELETE FROM brain_sessions
-       WHERE ended_at IS NOT NULL
-       AND started_at < datetime('now', '-' || ? || ' days')`,
-      [olderThanDays],
-    );
-    return { archived: result.changes };
+    return this.sessions.archiveSessions(olderThanDays);
   }
 
-  // ─── Session Query & Quality ─────────────────────────────────────
-
   getSessionById(id: string): BrainSession | null {
-    return this.getSession(id);
+    return this.sessions.getSession(id);
   }
 
   getSessionByPlanId(planId: string): BrainSession | null {
-    const row = this.provider.get<{
-      id: string;
-      started_at: string;
-      ended_at: string | null;
-      domain: string | null;
-      context: string | null;
-      tools_used: string;
-      files_modified: string;
-      plan_id: string | null;
-      plan_outcome: string | null;
-      extracted_at: string | null;
-    }>('SELECT * FROM brain_sessions WHERE plan_id = ? ORDER BY started_at DESC LIMIT 1', [planId]);
-
-    if (!row) return null;
-    return this.rowToSession(row);
+    return this.sessions.getSessionByPlanId(planId);
   }
 
   listSessions(query?: SessionListQuery): BrainSession[] {
-    const conditions: string[] = [];
-    const values: unknown[] = [];
-
-    if (query?.domain) {
-      conditions.push('domain = ?');
-      values.push(query.domain);
-    }
-    if (query?.active === true) {
-      conditions.push('ended_at IS NULL');
-    } else if (query?.active === false) {
-      conditions.push('ended_at IS NOT NULL');
-    }
-    if (query?.extracted === true) {
-      conditions.push('extracted_at IS NOT NULL');
-    } else if (query?.extracted === false) {
-      conditions.push('extracted_at IS NULL');
-    }
-
-    const where = conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : '';
-    const limit = query?.limit ?? 50;
-    const offset = query?.offset ?? 0;
-    values.push(limit, offset);
-
-    const rows = this.provider.all<{
-      id: string;
-      started_at: string;
-      ended_at: string | null;
-      domain: string | null;
-      context: string | null;
-      tools_used: string;
-      files_modified: string;
-      plan_id: string | null;
-      plan_outcome: string | null;
-      extracted_at: string | null;
-    }>(`SELECT * FROM brain_sessions ${where} ORDER BY started_at DESC LIMIT ? OFFSET ?`, values);
-
-    return rows.map((r) => this.rowToSession(r));
+    return this.sessions.listSessions(query);
   }
 
   computeSessionQuality(sessionId: string): SessionQuality {
-    const session = this.getSession(sessionId);
-    if (!session) throw new Error('Session not found: ' + sessionId);
-
-    // Completeness (0-25): session ended + has context + has domain
-    let completeness = 0;
-    if (session.endedAt) completeness += 10;
-    if (session.context) completeness += 8;
-    if (session.domain) completeness += 7;
-
-    // Artifact density (0-25): files modified
-    const fileCount = session.filesModified.length;
-    const artifactDensity = Math.min(25, fileCount * 5);
-
-    // Tool engagement (0-25): unique tools used
-    const uniqueTools = new Set(session.toolsUsed).size;
-    const toolEngagement = Math.min(25, uniqueTools * 5);
-
-    // Outcome clarity (0-25): plan outcome + extraction status
-    let outcomeClarity = 0;
-    if (session.planId) outcomeClarity += 8;
-    if (session.planOutcome === 'completed') outcomeClarity += 10;
-    else if (session.planOutcome === 'abandoned') outcomeClarity += 5;
-    else if (session.planOutcome) outcomeClarity += 7;
-    if (session.extractedAt) outcomeClarity += 7;
-
-    const overall = completeness + artifactDensity + toolEngagement + outcomeClarity;
-
-    return {
-      sessionId,
-      overall,
-      completeness,
-      artifactDensity,
-      toolEngagement,
-      outcomeClarity,
-    };
+    return this.sessions.computeSessionQuality(sessionId);
   }
 
   replaySession(sessionId: string): SessionReplay {
-    const session = this.getSession(sessionId);
-    if (!session) throw new Error('Session not found: ' + sessionId);
-
-    const quality = this.computeSessionQuality(sessionId);
-    const proposals = this.getProposals({ sessionId });
-
-    let durationMinutes: number | null = null;
-    if (session.startedAt && session.endedAt) {
-      const ms = new Date(session.endedAt).getTime() - new Date(session.startedAt).getTime();
-      durationMinutes = Math.round(ms / 60000);
-    }
-
-    return { session, quality, proposals, durationMinutes };
+    return this.sessions.replaySession(sessionId, (opts) => this.getProposals(opts));
   }
 
   // ─── Strength Scoring (delegated to StrengthScorer) ─────────────
@@ -470,7 +297,7 @@ export class BrainIntelligence {
   // ─── Knowledge Extraction ─────────────────────────────────────────
 
   extractKnowledge(sessionId: string): ExtractionResult {
-    const session = this.getSession(sessionId);
+    const session = this.sessions.getSession(sessionId);
     if (!session) throw new Error('Session not found: ' + sessionId);
 
     const proposals: KnowledgeProposal[] = [];
@@ -606,9 +433,7 @@ export class BrainIntelligence {
     }
 
     // Mark session as extracted
-    this.provider.run("UPDATE brain_sessions SET extracted_at = datetime('now') WHERE id = ?", [
-      sessionId,
-    ]);
+    this.sessions.markExtracted(sessionId);
 
     return {
       sessionId,
@@ -620,30 +445,7 @@ export class BrainIntelligence {
   resetExtracted(options?: { sessionId?: string; since?: string; all?: boolean }): {
     reset: number;
   } {
-    if (options?.sessionId) {
-      const info = this.provider.run(
-        'UPDATE brain_sessions SET extracted_at = NULL WHERE id = ? AND extracted_at IS NOT NULL',
-        [options.sessionId],
-      );
-      return { reset: info.changes };
-    }
-
-    if (options?.since) {
-      const info = this.provider.run(
-        'UPDATE brain_sessions SET extracted_at = NULL WHERE extracted_at >= ?',
-        [options.since],
-      );
-      return { reset: info.changes };
-    }
-
-    if (options?.all) {
-      const info = this.provider.run(
-        'UPDATE brain_sessions SET extracted_at = NULL WHERE extracted_at IS NOT NULL',
-      );
-      return { reset: info.changes };
-    }
-
-    return { reset: 0 };
+    return this.sessions.resetExtracted(options);
   }
 
   getProposals(options?: {
@@ -845,19 +647,7 @@ export class BrainIntelligence {
   exportData(): BrainExportData {
     const strengths = this.getStrengths({ limit: 10000 });
 
-    const sessionRows = this.provider.all<{
-      id: string;
-      started_at: string;
-      ended_at: string | null;
-      domain: string | null;
-      context: string | null;
-      tools_used: string;
-      files_modified: string;
-      plan_id: string | null;
-      plan_outcome: string | null;
-      extracted_at: string | null;
-    }>('SELECT * FROM brain_sessions ORDER BY started_at DESC');
-    const sessions = sessionRows.map((r) => this.rowToSession(r));
+    const sessions = this.sessions.listSessions({ limit: 100000 });
 
     const proposals = this.getProposals({ limit: 10000 });
     const globalPatterns = this.getGlobalPatterns(10000);
@@ -993,50 +783,6 @@ export class BrainIntelligence {
   }
 
   // ─── Private Helpers ──────────────────────────────────────────────
-
-  private getSession(id: string): BrainSession | null {
-    const row = this.provider.get<{
-      id: string;
-      started_at: string;
-      ended_at: string | null;
-      domain: string | null;
-      context: string | null;
-      tools_used: string;
-      files_modified: string;
-      plan_id: string | null;
-      plan_outcome: string | null;
-      extracted_at: string | null;
-    }>('SELECT * FROM brain_sessions WHERE id = ?', [id]);
-
-    if (!row) return null;
-    return this.rowToSession(row);
-  }
-
-  private rowToSession(row: {
-    id: string;
-    started_at: string;
-    ended_at: string | null;
-    domain: string | null;
-    context: string | null;
-    tools_used: string;
-    files_modified: string;
-    plan_id: string | null;
-    plan_outcome: string | null;
-    extracted_at: string | null;
-  }): BrainSession {
-    return {
-      id: row.id,
-      startedAt: row.started_at,
-      endedAt: row.ended_at,
-      domain: row.domain,
-      context: row.context,
-      toolsUsed: JSON.parse(row.tools_used) as string[],
-      filesModified: JSON.parse(row.files_modified) as string[],
-      planId: row.plan_id,
-      planOutcome: row.plan_outcome,
-      extractedAt: row.extracted_at,
-    };
-  }
 
   private rowToProposal(row: {
     id: string;
