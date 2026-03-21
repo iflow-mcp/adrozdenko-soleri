@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import type { Vault } from '../vault/vault.js';
 import type { Brain } from './brain.js';
 import type { PersistenceProvider } from '../persistence/types.js';
+import { StrengthScorer } from './strength-scorer.js';
 import type {
   PatternStrength,
   StrengthsQuery,
@@ -31,9 +32,6 @@ import type {
 
 // ─── Constants ──────────────────────────────────────────────────────
 
-const USAGE_MAX = 10;
-const SPREAD_MAX = 5;
-const RECENCY_DECAY_DAYS = 30;
 const EXTRACTION_TOOL_THRESHOLD = 3;
 const EXTRACTION_FILE_THRESHOLD = 3;
 const EXTRACTION_LONG_SESSION_MINUTES = 30;
@@ -48,11 +46,13 @@ export class BrainIntelligence {
   private vault: Vault;
   private brain: Brain;
   private provider: PersistenceProvider;
+  private scorer: StrengthScorer;
 
   constructor(vault: Vault, brain: Brain) {
     this.vault = vault;
     this.brain = brain;
     this.provider = vault.getProvider();
+    this.scorer = new StrengthScorer(vault);
     this.initializeTables();
   }
 
@@ -448,151 +448,14 @@ export class BrainIntelligence {
     return { session, quality, proposals, durationMinutes };
   }
 
-  // ─── Strength Scoring ─────────────────────────────────────────────
+  // ─── Strength Scoring (delegated to StrengthScorer) ─────────────
 
   computeStrengths(): PatternStrength[] {
-    // Gather feedback data grouped by entry_id
-    const feedbackRows = this.provider.all<{
-      entry_id: string;
-      total: number;
-      accepted: number;
-      dismissed: number;
-      modified: number;
-      failed: number;
-      last_used: string;
-    }>(
-      `SELECT entry_id,
-              COUNT(*) as total,
-              SUM(CASE WHEN action = 'accepted' THEN 1 ELSE 0 END) as accepted,
-              SUM(CASE WHEN action = 'dismissed' THEN 1 ELSE 0 END) as dismissed,
-              SUM(CASE WHEN action = 'modified' THEN 1 ELSE 0 END) as modified,
-              SUM(CASE WHEN action = 'failed' THEN 1 ELSE 0 END) as failed,
-              MAX(created_at) as last_used
-       FROM brain_feedback
-       GROUP BY entry_id`,
-    );
-
-    // Count unique session domains as spread proxy
-    const sessionRows = this.provider.all<{ domain: string }>(
-      'SELECT DISTINCT domain FROM brain_sessions WHERE domain IS NOT NULL',
-    );
-    const uniqueDomains = new Set(sessionRows.map((r) => r.domain));
-
-    const now = Date.now();
-    const strengths: PatternStrength[] = [];
-
-    for (const row of feedbackRows) {
-      // Look up vault entry for domain info
-      const entry = this.vault.get(row.entry_id);
-      const domain = entry?.domain ?? 'unknown';
-      const pattern = entry?.title ?? row.entry_id;
-
-      // Usage score: min(25, (count / USAGE_MAX) * 25)
-      const usageScore = Math.min(25, (row.total / USAGE_MAX) * 25);
-
-      // Spread score: use unique domains from sessions as proxy
-      const uniqueContexts = Math.min(uniqueDomains.size, 5);
-      const spreadScore = Math.min(25, (uniqueContexts / SPREAD_MAX) * 25);
-
-      // Success score: 25 * successRate
-      // modified = 0.5 positive, failed = excluded (system error, not relevance)
-      const relevantTotal = row.total - row.failed;
-      const successRate =
-        relevantTotal > 0 ? (row.accepted + row.modified * 0.5) / relevantTotal : 0;
-      const successScore = 25 * successRate;
-
-      // Recency score: max(0, 25 * (1 - daysSince / RECENCY_DECAY_DAYS))
-      const lastUsedMs = new Date(row.last_used).getTime();
-      const daysSince = (now - lastUsedMs) / (1000 * 60 * 60 * 24);
-      const recencyScore = Math.max(0, 25 * (1 - daysSince / RECENCY_DECAY_DAYS));
-
-      const strength = usageScore + spreadScore + successScore + recencyScore;
-
-      const ps: PatternStrength = {
-        pattern,
-        domain,
-        strength,
-        usageScore,
-        spreadScore,
-        successScore,
-        recencyScore,
-        usageCount: row.total,
-        uniqueContexts,
-        successRate,
-        lastUsed: row.last_used,
-      };
-
-      strengths.push(ps);
-
-      // Persist
-      this.provider.run(
-        `INSERT OR REPLACE INTO brain_strengths
-         (pattern, domain, strength, usage_score, spread_score, success_score, recency_score,
-          usage_count, unique_contexts, success_rate, last_used, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
-        [
-          ps.pattern,
-          ps.domain,
-          ps.strength,
-          ps.usageScore,
-          ps.spreadScore,
-          ps.successScore,
-          ps.recencyScore,
-          ps.usageCount,
-          ps.uniqueContexts,
-          ps.successRate,
-          ps.lastUsed,
-        ],
-      );
-    }
-
-    return strengths;
+    return this.scorer.computeStrengths();
   }
 
   getStrengths(query?: StrengthsQuery): PatternStrength[] {
-    const conditions: string[] = [];
-    const values: unknown[] = [];
-
-    if (query?.domain) {
-      conditions.push('domain = ?');
-      values.push(query.domain);
-    }
-    if (query?.minStrength !== undefined && query.minStrength !== null) {
-      conditions.push('strength >= ?');
-      values.push(query.minStrength);
-    }
-
-    const where = conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : '';
-    const limit = query?.limit ?? 50;
-    values.push(limit);
-
-    const rows = this.provider.all<{
-      pattern: string;
-      domain: string;
-      strength: number;
-      usage_score: number;
-      spread_score: number;
-      success_score: number;
-      recency_score: number;
-      usage_count: number;
-      unique_contexts: number;
-      success_rate: number;
-      last_used: string;
-    }>(`SELECT * FROM brain_strengths ${where} ORDER BY strength DESC LIMIT ?`, values);
-
-    return rows.map((r) => ({
-      pattern: r.pattern,
-      domain: r.domain,
-      strength: r.strength,
-      usageScore: r.usage_score,
-      spreadScore: r.spread_score,
-      successScore: r.success_score,
-      recencyScore: r.recency_score,
-      usageCount: r.usage_count,
-      uniqueContexts: r.unique_contexts,
-      successRate: r.success_rate,
-      lastUsed: r.last_used,
-    }));
+    return this.scorer.getStrengths(query);
   }
 
   recommend(context: {
@@ -601,76 +464,7 @@ export class BrainIntelligence {
     source?: string;
     limit?: number;
   }): PatternStrength[] {
-    const limit = context.limit ?? 5;
-
-    // Try domain-filtered first, fall back to all domains if too few results
-    let strengths = this.getStrengths({
-      domain: context.domain,
-      minStrength: 20, // lowered from 30 — small corpus needs lower threshold
-      limit: limit * 3,
-    });
-
-    // If domain-filtered returns too few, try without domain filter
-    // This handles cases where domain was stored as 'unknown' due to
-    // vault.get() returning null during computeStrengths
-    if (strengths.length < limit && context.domain) {
-      const allStrengths = this.getStrengths({
-        minStrength: 20,
-        limit: limit * 5,
-      });
-      // Include domain-matching AND entries where domain lookup failed
-      const additional = allStrengths.filter(
-        (s) =>
-          !strengths.some((existing) => existing.pattern === s.pattern) &&
-          (s.domain === context.domain || s.domain === 'unknown'),
-      );
-      strengths = [...strengths, ...additional];
-    }
-
-    // If task context provided, boost patterns with matching terms
-    if (context.task) {
-      const taskTerms = new Set(context.task.toLowerCase().split(/\W+/).filter(Boolean));
-      for (const s of strengths) {
-        const patternTerms = s.pattern.toLowerCase().split(/\W+/);
-        const overlap = patternTerms.filter((t) => taskTerms.has(t)).length;
-        if (overlap > 0) {
-          // Temporarily boost strength for ranking (doesn't persist)
-          (s as { strength: number }).strength += overlap * 5;
-        }
-      }
-    }
-
-    // Boost patterns with high source-specific acceptance rates
-    if (context.source) {
-      for (const s of strengths) {
-        const row = this.provider.get<{
-          total: number;
-          accepted: number;
-          modified: number;
-        }>(
-          `SELECT COUNT(*) as total,
-                  SUM(CASE WHEN action = 'accepted' THEN 1 ELSE 0 END) as accepted,
-                  SUM(CASE WHEN action = 'modified' THEN 1 ELSE 0 END) as modified
-           FROM brain_feedback
-           WHERE entry_id = (SELECT id FROM entries WHERE title = ? LIMIT 1)
-             AND source = ?`,
-          [s.pattern, context.source],
-        ) as {
-          total: number;
-          accepted: number;
-          modified: number;
-        };
-
-        if (row.total >= 3) {
-          const sourceRate = (row.accepted + row.modified * 0.5) / row.total;
-          // Boost up to +10 points for high source-specific acceptance
-          (s as { strength: number }).strength += sourceRate * 10;
-        }
-      }
-    }
-
-    strengths.sort((a, b) => b.strength - a.strength);
-    return strengths.slice(0, limit);
+    return this.scorer.recommend(context);
   }
 
   // ─── Knowledge Extraction ─────────────────────────────────────────
@@ -995,61 +789,21 @@ export class BrainIntelligence {
     return { promoted, failed, gated };
   }
 
-  // ─── Intelligence Pipeline ────────────────────────────────────────
+  // ─── Intelligence Pipeline (delegated to StrengthScorer) ─────────
 
   buildIntelligence(): BuildIntelligenceResult {
-    // Step 1: Compute and persist strengths
     const strengths = this.computeStrengths();
-
-    // Step 2: Build global registry
-    const globalPatterns = this.buildGlobalRegistry(strengths);
-
-    // Step 3: Build domain profiles
-    const domainProfiles = this.buildDomainProfiles(strengths);
-
-    return {
-      strengthsComputed: strengths.length,
-      globalPatterns,
-      domainProfiles,
-    };
+    const globalPatterns = this.scorer.buildGlobalRegistry(strengths);
+    const domainProfiles = this.scorer.buildDomainProfiles(strengths);
+    return { strengthsComputed: strengths.length, globalPatterns, domainProfiles };
   }
 
   getGlobalPatterns(limit = 20): GlobalPattern[] {
-    const rows = this.provider.all<{
-      pattern: string;
-      domains: string;
-      total_strength: number;
-      avg_strength: number;
-      domain_count: number;
-    }>('SELECT * FROM brain_global_registry ORDER BY total_strength DESC LIMIT ?', [limit]);
-
-    return rows.map((r) => ({
-      pattern: r.pattern,
-      domains: JSON.parse(r.domains) as string[],
-      totalStrength: r.total_strength,
-      avgStrength: r.avg_strength,
-      domainCount: r.domain_count,
-    }));
+    return this.scorer.getGlobalPatterns(limit);
   }
 
   getDomainProfile(domain: string): DomainProfile | null {
-    const row = this.provider.get<{
-      domain: string;
-      top_patterns: string;
-      session_count: number;
-      avg_session_duration: number;
-      last_activity: string;
-    }>('SELECT * FROM brain_domain_profiles WHERE domain = ?', [domain]);
-
-    if (!row) return null;
-
-    return {
-      domain: row.domain,
-      topPatterns: JSON.parse(row.top_patterns) as Array<{ pattern: string; strength: number }>,
-      sessionCount: row.session_count,
-      avgSessionDuration: row.avg_session_duration,
-      lastActivity: row.last_activity,
-    };
+    return this.scorer.getDomainProfile(domain);
   }
 
   // ─── Data Management ──────────────────────────────────────────────
@@ -1334,90 +1088,4 @@ export class BrainIntelligence {
     };
   }
 
-  private buildGlobalRegistry(strengths: PatternStrength[]): number {
-    // Group strengths by pattern
-    const patternMap = new Map<string, PatternStrength[]>();
-    for (const s of strengths) {
-      const list = patternMap.get(s.pattern) ?? [];
-      list.push(s);
-      patternMap.set(s.pattern, list);
-    }
-
-    this.provider.run('DELETE FROM brain_global_registry');
-
-    let count = 0;
-    for (const [pattern, entries] of patternMap) {
-      const domains = [...new Set(entries.map((e) => e.domain))];
-      const totalStrength = entries.reduce((sum, e) => sum + e.strength, 0);
-      const avgStrength = totalStrength / entries.length;
-
-      this.provider.run(
-        `INSERT INTO brain_global_registry
-         (pattern, domains, total_strength, avg_strength, domain_count, updated_at)
-         VALUES (?, ?, ?, ?, ?, datetime('now'))`,
-        [pattern, JSON.stringify(domains), totalStrength, avgStrength, domains.length],
-      );
-      count++;
-    }
-
-    return count;
-  }
-
-  private buildDomainProfiles(strengths: PatternStrength[]): number {
-    // Group strengths by domain
-    const domainMap = new Map<string, PatternStrength[]>();
-    for (const s of strengths) {
-      const list = domainMap.get(s.domain) ?? [];
-      list.push(s);
-      domainMap.set(s.domain, list);
-    }
-
-    this.provider.run('DELETE FROM brain_domain_profiles');
-
-    let count = 0;
-    for (const [domain, entries] of domainMap) {
-      entries.sort((a, b) => b.strength - a.strength);
-      const topPatterns = entries.slice(0, 10).map((e) => ({
-        pattern: e.pattern,
-        strength: e.strength,
-      }));
-
-      // Count sessions for this domain
-      const sessionCount = this.provider.get<{ c: number }>(
-        'SELECT COUNT(*) as c FROM brain_sessions WHERE domain = ?',
-        [domain],
-      )!.c;
-
-      // Average session duration (in minutes)
-      const durationRow = this.provider.get<{ avg_min: number | null }>(
-        `SELECT AVG(
-          (julianday(ended_at) - julianday(started_at)) * 1440
-        ) as avg_min
-        FROM brain_sessions
-        WHERE domain = ? AND ended_at IS NOT NULL`,
-        [domain],
-      )!;
-
-      const lastActivity = entries.reduce(
-        (latest, e) => (e.lastUsed > latest ? e.lastUsed : latest),
-        '',
-      );
-
-      this.provider.run(
-        `INSERT INTO brain_domain_profiles
-         (domain, top_patterns, session_count, avg_session_duration, last_activity, updated_at)
-         VALUES (?, ?, ?, ?, ?, datetime('now'))`,
-        [
-          domain,
-          JSON.stringify(topPatterns),
-          sessionCount,
-          durationRow.avg_min ?? 0,
-          lastActivity || new Date().toISOString(),
-        ],
-      );
-      count++;
-    }
-
-    return count;
-  }
 }
