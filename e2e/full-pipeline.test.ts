@@ -196,10 +196,41 @@ describe('E2E: full-pipeline', () => {
     });
     expect(captureRes.success).toBe(true);
 
+    // Default search returns summaries
     const searchRes = await callOp(`${AGENT_ID}_memory`, 'memory_search', {
       query: 'E2E tests pipeline',
     });
     expect(searchRes.success).toBe(true);
+    const searchData = searchRes.data as { results: Array<{ id: string; summary: string; project: string }>; total: number };
+    expect(searchData.results).toBeDefined();
+    expect(searchData.total).toBeGreaterThanOrEqual(0);
+    if (searchData.results.length > 0) {
+      expect(searchData.results[0].id).toBeDefined();
+      expect(searchData.results[0].summary).toBeDefined();
+      expect(searchData.results[0].summary.length).toBeLessThanOrEqual(120);
+    }
+  });
+
+  it('memory: memory_list returns summaries by default', async () => {
+    const listRes = await callOp(`${AGENT_ID}_memory`, 'memory_list', {});
+    expect(listRes.success).toBe(true);
+    const listData = listRes.data as { entries: Array<{ id: string; summary: string; project: string; createdAt: number }>; total: number };
+    expect(listData.entries).toBeDefined();
+    expect(typeof listData.total).toBe('number');
+    if (listData.entries.length > 0) {
+      expect(listData.entries[0].id).toBeDefined();
+      expect(listData.entries[0].summary).toBeDefined();
+      expect(listData.entries[0].summary.length).toBeLessThanOrEqual(120);
+      expect(listData.entries[0].createdAt).toBeDefined();
+    }
+  });
+
+  it('memory: memory_list verbose returns full objects', async () => {
+    const listRes = await callOp(`${AGENT_ID}_memory`, 'memory_list', { verbose: true });
+    expect(listRes.success).toBe(true);
+    const listData = listRes.data as { memories: Array<{ id: string; summary: string; context: string }>; stats: { total: number } };
+    expect(listData.memories).toBeDefined();
+    expect(listData.stats).toBeDefined();
   });
 
   // --- Admin Facade ---
