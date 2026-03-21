@@ -13,6 +13,7 @@ import { StrengthScorer } from './strength-scorer.js';
 import { SessionManager } from './session-manager.js';
 import { ProposalManager } from './proposal-manager.js';
 import type { GovernanceGate, PromoteResult } from './proposal-manager.js';
+import { AutoLearning } from './auto-learning.js';
 import type {
   PatternStrength,
   StrengthsQuery,
@@ -38,9 +39,6 @@ const EXTRACTION_TOOL_THRESHOLD = 3;
 const EXTRACTION_FILE_THRESHOLD = 3;
 const EXTRACTION_LONG_SESSION_MINUTES = 30;
 const EXTRACTION_HIGH_FEEDBACK_RATIO = 0.8;
-const AUTO_PROMOTE_THRESHOLD = 0.8;
-const AUTO_PROMOTE_PENDING_MIN = 0.4;
-const AUTO_BUILD_INTELLIGENCE_EVERY_N_SESSIONS = 3;
 
 // ─── Class ──────────────────────────────────────────────────────────
 
@@ -51,6 +49,7 @@ export class BrainIntelligence {
   private scorer: StrengthScorer;
   private sessions: SessionManager;
   private proposals: ProposalManager;
+  private autoLearning: AutoLearning;
 
   constructor(vault: Vault, brain: Brain) {
     this.vault = vault;
@@ -60,6 +59,10 @@ export class BrainIntelligence {
     this.initializeTables();
     this.sessions = new SessionManager(this.provider);
     this.proposals = new ProposalManager(this.provider, brain);
+    this.autoLearning = new AutoLearning(this.provider, brain);
+    // Wire circular deps after construction
+    this.autoLearning.extractKnowledge = (id) => this.extractKnowledge(id);
+    this.autoLearning.buildIntelligence = () => { this.buildIntelligence(); };
   }
 
   // ─── Table Initialization ─────────────────────────────────────────
@@ -149,103 +152,9 @@ export class BrainIntelligence {
     return session;
   }
 
-  /**
-   * Attempt auto-extraction after session end if the session has enough signal.
-   * Gate: at least 1 tool used OR 1 file modified OR a plan was associated.
-   * Silently skips if already extracted or insufficient data.
-   *
-   * After extraction, auto-promotes high-confidence proposals (>= 0.8) via
-   * enrichAndCapture() (which has built-in dedup). Proposals between 0.4-0.8
-   * are queued as pending. Below 0.4 are logged only.
-   *
-   * Also tracks completed sessions and auto-builds intelligence every N sessions.
-   */
+  /** Delegate auto-extraction and learning to AutoLearning module. */
   private autoExtractIfReady(session: BrainSession): void {
-    if (!session.endedAt) return;
-    if (session.extractedAt) return;
-
-    const hasSignal =
-      session.toolsUsed.length > 0 || session.filesModified.length > 0 || session.planId !== null;
-
-    if (!hasSignal) return;
-
-    try {
-      const result = this.extractKnowledge(session.id);
-      this.autoPromoteProposals(result.proposals);
-    } catch {
-      // Non-critical — don't break session end
-    }
-
-    // Auto-build intelligence after N completed plan sessions
-    if (session.planOutcome === 'completed') {
-      this.maybeAutoBuildIntelligence();
-    }
-  }
-
-  /**
-   * Auto-promote high-confidence proposals via enrichAndCapture().
-   * Dedup in enrichAndCapture() handles novelty gating:
-   * - TF-IDF similarity >= 0.8 → blocked (near-duplicate)
-   * - Content-hash match → blocked (exact duplicate)
-   */
-  private autoPromoteProposals(proposals: KnowledgeProposal[]): void {
-    for (const p of proposals) {
-      if (p.confidence >= AUTO_PROMOTE_THRESHOLD) {
-        // High confidence — auto-promote through dedup pipeline
-        try {
-          const vaultType: 'pattern' | 'anti-pattern' | 'rule' =
-            p.type === 'anti-pattern' ? 'anti-pattern' : 'pattern';
-          const result = this.brain.enrichAndCapture({
-            id: `proposal-${p.id}`,
-            type: vaultType,
-            domain: 'brain-intelligence',
-            title: p.title,
-            severity: 'suggestion',
-            description: p.description,
-            tags: ['auto-extracted', 'auto-promoted', p.rule],
-          });
-          if (result.captured) {
-            this.provider.run('UPDATE brain_proposals SET promoted = 1 WHERE id = ?', [p.id]);
-          }
-          // If blocked by dedup, leave as unpromoted — that's correct behavior
-        } catch {
-          // Non-critical — proposal stays as pending
-        }
-      } else if (p.confidence < AUTO_PROMOTE_PENDING_MIN) {
-        // Low confidence — mark as not surfaceable (promoted = false is already default)
-        // Just log, don't surface in briefings
-      }
-      // Medium confidence (0.4-0.8) — stays as pending, surfaced in briefing
-    }
-  }
-
-  /**
-   * Track completed sessions and auto-trigger buildIntelligence() every N sessions.
-   */
-  private maybeAutoBuildIntelligence(): void {
-    try {
-      const row = this.provider.get<{ value: string }>(
-        "SELECT value FROM brain_metadata WHERE key = 'sessions_since_last_build'",
-      );
-      const current = row ? parseInt(row.value, 10) : 0;
-      const next = current + 1;
-
-      if (next >= AUTO_BUILD_INTELLIGENCE_EVERY_N_SESSIONS) {
-        this.buildIntelligence();
-        this.provider.run(
-          `INSERT OR REPLACE INTO brain_metadata (key, value, updated_at)
-           VALUES ('sessions_since_last_build', '0', datetime('now'))`,
-        );
-      } else {
-        this.provider.run(
-          `INSERT OR REPLACE INTO brain_metadata (key, value, updated_at)
-           VALUES ('sessions_since_last_build', ?, datetime('now'))`,
-          [String(next)],
-        );
-      }
-    } catch {
-      // Non-critical — don't break session end
-    }
+    this.autoLearning.autoExtractIfReady(session);
   }
 
   // ─── Session Query & Quality (delegated to SessionManager) ──────
