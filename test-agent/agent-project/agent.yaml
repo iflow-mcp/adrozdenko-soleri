@@ -1,0 +1,9 @@
+id: test-agent
+name: Test Agent
+role: Test Assistant
+description: A test agent for MCP server validation
+domains:
+  - test
+principles:
+  - Test principle
+tone: pragmatic

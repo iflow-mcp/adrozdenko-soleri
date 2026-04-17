@@ -1,5 +1,5 @@
 {
-  "name": "@soleri/engine",
+  "name": "@iflow-mcp/adrozdenko-engine",
   "version": "9.22.0",
   "description": "Soleri Knowledge Engine — MCP server binary for AI agents. Reads agent.yaml, boots vault/brain/planner, registers tools.",
   "keywords": [
@@ -18,7 +18,7 @@
     "directory": "packages/engine"
   },
   "bin": {
-    "soleri-engine": "bin/soleri-engine.js"
+    "iflow-mcp_adrozdenko-engine": "bin/soleri-engine.js"
   },
   "type": "module",
   "publishConfig": {
